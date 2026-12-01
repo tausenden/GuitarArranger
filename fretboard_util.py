@@ -630,6 +630,16 @@ class Fretboard:
                 self.note_names[(root_index + 7) % 12]   # Perfect fifth
             ]
             
+        # Handle augmented chords (e.g., "F#aug")
+        elif chord_name.endswith("aug"):
+            root = chord_name[:-3]
+            root_index = self.note_names.index(root)
+            return [
+                self.note_names[root_index],
+                self.note_names[(root_index + 4) % 12],  # Major third
+                self.note_names[(root_index + 8) % 12]   # Augmented fifth
+            ]
+            
         # Handle diminished chords (e.g., "Bdim", "Bo")
         elif chord_name.endswith("dim") or chord_name.endswith("o"):
             root = chord_name[:-3] if chord_name.endswith("dim") else chord_name[:-1]

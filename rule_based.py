@@ -10,13 +10,55 @@ import subprocess
 from pydub import AudioSegment
 from sonata_utils import jpath, create_dir_if_not_exist
 import random
+import os
+import glob
+import argparse
+import time
 
 
 def main():
+    # Simple batch processing without CLI args
+    # Configure your input and output folders here
+    input_folder = '../AutomaticGuitarArrangement/song_midis'
+    output_base_folder = '../AutomaticGuitarArrangement/rule_based_output'
+    bar_start = 0
+    bar_duration = None  # None or <=0 means process the whole song
+
+    os.makedirs(output_base_folder, exist_ok=True)
+
     arranger = ArrangerSystem()
-    midi_fp = 'misc/midi_normalized/caihong.mid'
-    # midi_fp = 'misc/canon_in_D.mid'
-    arranger.arrange_song_from_midi(midi_fp)
+
+    midi_files = [f for f in os.listdir(input_folder) if f.lower().endswith(('.mid', '.midi'))]
+    if not midi_files:
+        print(f"No MIDI files found in {input_folder}")
+        return 1
+
+    total_start_time = time.time()
+    
+    for filename in midi_files:
+        midi_file_path = os.path.join(input_folder, filename)
+        song_name = os.path.splitext(filename)[0]
+        song_output_folder = os.path.join(output_base_folder, song_name)
+
+        os.makedirs(song_output_folder, exist_ok=True)
+        song_start_time = time.time()
+        try:
+            arranger.arrange_song_from_midi_with_custom_output(
+                midi_file_path, song_output_folder, bar_start, bar_duration
+            )
+            song_elapsed = time.time() - song_start_time
+            print(f"✓ Successfully processed {song_name} (Time: {song_elapsed:.2f}s)")
+        except Exception as e:
+            song_elapsed = time.time() - song_start_time
+            raise e
+            print(f"✗ Failed to process {song_name} (Time: {song_elapsed:.2f}s): {e}")
+            continue
+
+    total_elapsed = time.time() - total_start_time
+    print(f"\n{'='*50}")
+    print(f"Total processing time: {total_elapsed:.2f}s")
+    print(f"{'='*50}")
+    return 0
 
 
 class ArrangerSystem:
@@ -25,19 +67,87 @@ class ArrangerSystem:
         self.voicer = Voicer()
         self.arpeggiator = Arpeggiator()
 
-    def arrange_song_from_midi(self, midi_fp):
-        song_name = midi_fp.split('/')[-1].split('.')[0]
-        print(f'Arranging song: {song_name}')
+    def arrange_folder(self, input_folder, output_folder, bar_start=0, bar_duration=None):
+        """
+        Process all MIDI files in the input folder and save results to output folder.
         
-        bar_start = 60
-        bar_duration = 8
-        bar_end = bar_start + bar_duration
+        Args:
+            input_folder (str): Path to folder containing MIDI files
+            output_folder (str): Path to folder where results will be saved
+            bar_start (int): Starting bar for processing (default: 0)
+            bar_duration (int): Number of bars to process (default: full song)
+        """
+        # Create output directory if it doesn't exist
+        create_dir_if_not_exist(output_folder)
+        
+        # Find all MIDI files in the input folder
+        midi_extensions = ['*.mid', '*.midi', '*.MID', '*.MIDI']
+        midi_files = []
+        for extension in midi_extensions:
+            midi_files.extend(glob.glob(os.path.join(input_folder, extension)))
+        
+        if not midi_files:
+            print(f"No MIDI files found in {input_folder}")
+            return
+            
+        print(f"Found {len(midi_files)} MIDI files to process:")
+        for midi_file in midi_files:
+            print(f"  - {os.path.basename(midi_file)}")
+        print()
+        
+        # Process each MIDI file
+        processed_count = 0
+        failed_count = 0
+        batch_start_time = time.time()
+        
+        for midi_file in midi_files:
+            print(f"Processing: {os.path.basename(midi_file)}")
+            song_name = os.path.splitext(os.path.basename(midi_file))[0]
+            
+            # Create output subdirectory for this song
+            song_output_dir = os.path.join(output_folder, song_name)
+            create_dir_if_not_exist(song_output_dir)
+            
+            # Process the MIDI file with custom output directory
+            song_start_time = time.time()
+            self.arrange_song_from_midi_with_custom_output(
+                midi_file, song_output_dir, bar_start, bar_duration
+            )
+            song_elapsed = time.time() - song_start_time
+            
+            processed_count += 1
+            print(f"✓ Successfully processed {song_name} (Time: {song_elapsed:.2f}s)\n")
+        
+        batch_elapsed = time.time() - batch_start_time
+        print(f"Batch processing completed!")
+        print(f"Successfully processed: {processed_count}")
+        print(f"Failed: {failed_count}")
+        print(f"Total files: {len(midi_files)}")
+        print(f"Total time: {batch_elapsed:.2f}s")
+        print(f"Results saved to: {output_folder}")
 
-        save_name = f'{song_name}_bar_{bar_start}_{bar_end}'
-        save_dir = jpath('outputs', song_name, f'{save_name}')
+    def arrange_song_from_midi_with_custom_output(self, midi_fp, output_dir, bar_start, bar_duration):
+        """
+        Arrange a song from MIDI with a custom output directory.
+        """
+        song_name = os.path.splitext(os.path.basename(midi_fp))[0]
+        print(f'Arranging song: {song_name}')
+        start_time = time.time()
+        
+        full_mt = MultiTrack.from_midi(midi_fp)
+        total_bars = len(full_mt)
+        if not bar_duration or bar_duration <= 0:
+            bar_end = total_bars
+            end_tag = 'end'
+        else:
+            bar_end = min(bar_start + bar_duration, total_bars)
+            end_tag = str(bar_end)
+
+        save_name = f'{song_name}'
+        save_dir = output_dir
         create_dir_if_not_exist(save_dir)
         
-        self.mt = MultiTrack.from_midi(midi_fp)[bar_start:bar_end]
+        self.mt = full_mt[bar_start:bar_end]
 
         self.mt.quantize_to_16th()
         # self.mt.shift_pitch(-5)
@@ -65,16 +175,34 @@ class ArrangerSystem:
         self.midi_to_wav(melody_fp, sf_path, melody_audio_fp)
         self.post_process_wav(melody_audio_fp, silence_thresh_db=-40.0, padding_ms=200, target_dbfs=-0.1)
 
-        # Get chart sequence (left hand modeling)
-        chart_seq = self.voicer.generate_chart_sequence_for_song(melody, chord_of_bars)
-        if not chart_seq or len(chart_seq) == 0:
+        # Get chart sequence(s) (left hand modeling)
+        chart_seq_or_list = self.voicer.generate_chart_sequence_for_song(
+            melody, chord_of_bars, allow_next_best=False
+        )
+        # Normalize to list of sequences
+        if chart_seq_or_list and isinstance(chart_seq_or_list[0], Chart):
+            candidate_chart_seqs = [chart_seq_or_list]
+        else:
+            candidate_chart_seqs = chart_seq_or_list
+        if not candidate_chart_seqs:
             raise ValueError('No chart sequence generated. Please check model robustness.')
         chart_fp = jpath(save_dir, f'{save_name}_chart.txt')
         print(f'Saving chart sequence to {chart_fp}')
         self.voicer.save_chart_sequence_to_file(chart_seq, chart_fp)
 
         # Tab generation given charts (right hand modeling)
-        song_tab = self.arpeggiator.arpeggiate_a_song(melody, chart_seq, notes_of_bars)
+        last_err = None
+        song_tab = None
+        for chart_seq in candidate_chart_seqs:
+            try:
+                song_tab = self.arpeggiator.arpeggiate_a_song(melody, chart_seq, notes_of_bars)
+                if song_tab is not None:
+                    break
+            except Exception as e:
+                last_err = e
+                continue
+        if song_tab is None:
+            raise last_err if last_err is not None else ValueError('Failed to arpeggiate any chart sequence.')
 
         # Save the tab to file
         tab_fp = jpath(save_dir, f'{save_name}_tab.txt')
@@ -101,7 +229,9 @@ class ArrangerSystem:
         print(f'Synthesizing MIDI to WAV: {audio_fp}')
         self.midi_to_wav(midi_fp, sf_path, audio_fp)
         self.post_process_wav(audio_fp, silence_thresh_db=-40.0, padding_ms=200, target_dbfs=-0.1)
-
+        
+        elapsed_time = time.time() - start_time
+        print(f'Arrangement completed in {elapsed_time:.2f}s')
 
     def normalize_melody_range(self, melody_of_bars:List[NoteSeq]):
         '''
@@ -285,10 +415,89 @@ class Voicer:
             chart.fret_more_note(melody_note_sfs, melody_list=melody_str)
             ret.append(chart)
 
-        # If no chart candidate, raise warning
+        # If no chart candidate, try relaxed fallbacks to keep arrangement going
         if len(ret) == 0:
             print(f'Warning: No chart candidate found for melody {block.melody} with chord {block.chord}.')
             print('possible positions for melody only:', possible_positions)
+
+            # New fallback order:
+            # 1) Widen the left-hand span to 5 frets (keep root enforcement)
+            widened_ret = []
+            possible_positions_relaxed = self.fretboard.find_all_playable_position_of_note_set(melody, max_fret_span=5)
+            for position in possible_positions_relaxed:
+                chord_str = f'{block.chord[0]}{block.chord[1]}' if block.chord is not None else 'N/A'
+                try:
+                    chord_note_sfs = self.fretboard.press_chord(
+                        chord_str,
+                        position=position,
+                        string_press_once=False,
+                        enforce_root=True,  # keep root
+                        closed=False,
+                        force_highest_pitch=lowest_melody_note,
+                    )
+                except Exception:
+                    continue
+                melody_note_sfs = self.fretboard.press_note_set(note_set=melody, lowest_fret=position)
+                melody_strings = set([sf[0] for sf in melody_note_sfs])
+                chord_strings = set([sf[0] for sf in chord_note_sfs])
+                if len(chord_strings - melody_strings) < 1:
+                    continue
+                chord_name = f'{block.chord[0]}{block.chord[1]}'
+                chart = Chart(string_fret_list=chord_note_sfs, chord_name=chord_name)
+                melody_str = ' '.join(melody)
+                chart.fret_more_note(melody_note_sfs, melody_list=melody_str)
+                widened_ret.append(chart)
+            if widened_ret:
+                print('Fallback applied: widen fret span to 5.')
+                return widened_ret
+
+            # 2) Give up the root note (relax enforce_root)
+            relaxed_ret = []
+            for position in possible_positions:
+                chord_str = f'{block.chord[0]}{block.chord[1]}' if block.chord is not None else 'N/A'
+                try:
+                    chord_note_sfs = self.fretboard.press_chord(
+                        chord_str,
+                        position=position,
+                        string_press_once=False,
+                        enforce_root=False,  # relaxed root
+                        closed=False,
+                        force_highest_pitch=lowest_melody_note,
+                    )
+                except Exception:
+                    continue
+                melody_note_sfs = self.fretboard.press_note_set(note_set=melody, lowest_fret=position)
+                melody_strings = set([sf[0] for sf in melody_note_sfs])
+                chord_strings = set([sf[0] for sf in chord_note_sfs])
+                if len(chord_strings - melody_strings) < 1:
+                    continue
+                chord_name = f'{block.chord[0]}{block.chord[1]}'
+                chart = Chart(string_fret_list=chord_note_sfs, chord_name=chord_name)
+                melody_str = ' '.join(melody)
+                chart.fret_more_note(melody_note_sfs, melody_list=melody_str)
+                relaxed_ret.append(chart)
+            if relaxed_ret:
+                print('Fallback applied: relax enforce_root (give up root requirement).')
+                return relaxed_ret
+            # Final safety: create melody-only chart candidates across all playable positions
+            try:
+                if possible_positions:
+                    chord_name = f'{block.chord[0]}{block.chord[1]}' if block.chord is not None else 'N/A'
+                    melody_str = ' '.join(melody)
+                    melody_only_candidates = []
+                    for position in possible_positions:
+                        melody_note_sfs = self.fretboard.press_note_set(note_set=melody, lowest_fret=position)
+                        if not melody_note_sfs:
+                            continue
+                        chart = Chart(string_fret_list=melody_note_sfs, chord_name=chord_name)
+                        chart.fret_more_note(melody_note_sfs, melody_list=melody_str)
+                        melody_only_candidates.append(chart)
+                    if melody_only_candidates:
+                        print('Fallback applied: melody-only charts for this block (multi-position).')
+                        return melody_only_candidates[:4]
+            except Exception:
+                pass
+
             return []
 
         return ret
@@ -314,18 +523,28 @@ class Voicer:
 
         return ret
 
-    def find_best_chart_path(self, chart_candidates_seq):
+    def find_best_chart_path(self, chart_candidates_seq, allow_next_best: bool = False):
         '''
-        Find the best path for the song
-        That minimize the left hand position movement
-        Uses Dijkstra's algorithm to find the path with minimal sum of avg_fret differences.
+        Find best chart path minimizing left hand movement.
+        If allow_next_best=True, return all complete paths in best-first order
+        so callers can try the next-best if the best fails downstream.
         '''
         import heapq
-        if not chart_candidates_seq and not all(chart_candidates_seq):
+        if not chart_candidates_seq:
             return []
-        
-        # # Remove empty chart candidate layers
-        # chart_candidates_seq = [layer for layer in chart_candidates_seq if layer]
+        # Ensure there is at least one non-empty layer
+        first_non_empty_idx = None
+        for i, layer in enumerate(chart_candidates_seq):
+            if layer:
+                first_non_empty_idx = i
+                break
+        if first_non_empty_idx is None:
+            return []
+        # If first layer is empty, seed from the first non-empty one by duplicating it backward
+        if first_non_empty_idx != 0:
+            seed_layer = chart_candidates_seq[first_non_empty_idx]
+            for _ in range(first_non_empty_idx):
+                chart_candidates_seq.insert(0, seed_layer)
 
         # If any layer is empty, copy the previous layer
         for i in range(1, len(chart_candidates_seq)):
@@ -333,31 +552,56 @@ class Voicer:
                 chart_candidates_seq[i] = chart_candidates_seq[i-1]
 
         n_layers = len(chart_candidates_seq)
-        # Each node is (layer_idx, chart_idx)
-        # Dijkstra: (total_cost, layer_idx, chart_idx, path_so_far)
-        heap = []
-        for idx, chart in enumerate(chart_candidates_seq[0]):
-            heapq.heappush(heap, (0, 0, idx, [idx]))  # cost, layer, chart_idx, path (as indices)
-        # best_cost[layer][chart_idx] = cost
-        best_cost = [{} for _ in range(n_layers)]
-        for idx in range(len(chart_candidates_seq[0])):
-            best_cost[0][idx] = 0
+        if n_layers == 0 or not chart_candidates_seq[0]:
+            return []
+
+        # Best-first enumeration using a min-heap over partial paths
+        heap = []  # (total_cost, layer_idx, last_idx, path_indices)
+        for idx, _ in enumerate(chart_candidates_seq[0]):
+            heapq.heappush(heap, (0.0, 0, idx, [idx]))
+
+        if not allow_next_best:
+            # Standard Dijkstra to first completion
+            best_cost = [{} for _ in range(n_layers)]
+            for idx in range(len(chart_candidates_seq[0])):
+                best_cost[0][idx] = 0.0
+            while heap:
+                cost, layer, idx, path = heapq.heappop(heap)
+                if layer == n_layers - 1:
+                    return [chart_candidates_seq[i][j] for i, j in enumerate(path)]
+                current_chart = chart_candidates_seq[layer][idx]
+                for next_idx, next_chart in enumerate(chart_candidates_seq[layer + 1]):
+                    edge_cost = abs(current_chart.avg_fret - next_chart.avg_fret)
+                    new_cost = cost + edge_cost
+                    if next_idx not in best_cost[layer + 1] or new_cost < best_cost[layer + 1][next_idx]:
+                        best_cost[layer + 1][next_idx] = new_cost
+                        heapq.heappush(heap, (new_cost, layer + 1, next_idx, path + [next_idx]))
+            return []
+
+        # allow_next_best=True path: collect alternatives in best-first order
+        results = []
+        seen_complete_paths = set()
+
         while heap:
             cost, layer, idx, path = heapq.heappop(heap)
             if layer == n_layers - 1:
-                # Reached last layer, connect to end node (cost 0)
-                return [chart_candidates_seq[i][j] for i, j in enumerate(path)]
+                key = tuple(path)
+                if key in seen_complete_paths:
+                    continue
+                seen_complete_paths.add(key)
+                results.append([chart_candidates_seq[i][j] for i, j in enumerate(path)])
+                continue
             current_chart = chart_candidates_seq[layer][idx]
-            for next_idx, next_chart in enumerate(chart_candidates_seq[layer + 1]):
+            next_layer = layer + 1
+            for next_idx, next_chart in enumerate(chart_candidates_seq[next_layer]):
                 edge_cost = abs(current_chart.avg_fret - next_chart.avg_fret)
-                new_cost = cost + edge_cost
-                if next_idx not in best_cost[layer + 1] or new_cost < best_cost[layer + 1][next_idx]:
-                    best_cost[layer + 1][next_idx] = new_cost
-                    heapq.heappush(heap, (new_cost, layer + 1, next_idx, path + [next_idx]))
-        # If we get here, no path found
-        return []
+                heapq.heappush(heap, (cost + edge_cost, next_layer, next_idx, path + [next_idx]))
 
-    def generate_chart_sequence_for_song(self, melody_of_bars:List[NoteSeq], chord_progression):
+        return results
+
+    
+
+    def generate_chart_sequence_for_song(self, melody_of_bars:List[NoteSeq], chord_progression, allow_next_best: bool = False):
         '''
         Find the best chart sequence for the melody and chord progression of a song.
         That minimize the left-hand position-wise movement on neck
@@ -368,9 +612,8 @@ class Voicer:
         chart_candidates = []
         for melody_of_bar, chord_of_bar in zip(melody_of_bars, chord_progression):
             chart_candidates.extend(self.generate_chart_candidate_sequence_for_bar(melody_of_bar, chord_of_bar))
-        
-        best_chart_seq = self.find_best_chart_path(chart_candidates)
 
+        best_chart_seq = self.find_best_chart_path(chart_candidates,allow_next_best=allow_next_best)
         return best_chart_seq
 
     def save_chart_sequence_to_file(self, chart_sequence, filename):
@@ -421,12 +664,13 @@ class Arpeggiator:
         melody_first_half = NoteSeq([note for note in melody.notes if note.onset < 24])
         melody_second_half = NoteSeq([note for note in melody.notes if note.onset >= 24])
         assert len(chart_list_of_the_bar) == 2, "There should be exactly 2 charts for a bar."
-        assert len(notes_of_the_bar.notes) > 0, "There should be notes in the bar."
-
+        #assert len(notes_of_the_bar.notes) > 0, "There should be notes in the bar."
+        # allow empty bar
+        
         # Feature extraction, getting 
 
         # 1. Melody note onset position
-        melody_onset_positions = [note.onset // coeff for note in melody.notes]
+        melody_onset_positions = [min(note.onset // coeff, self.time_res - 1) for note in melody.notes]
 
         # 2. Bass note onset position
         bass_note_1_class = chart_list_of_the_bar[0].chord_name[:1] if '#' not in chart_list_of_the_bar[0].chord_name else chart_list_of_the_bar[0].chord_name[:2]
@@ -434,9 +678,9 @@ class Arpeggiator:
         bass_note_1 = get_bass_note_seq(notes_first_half, bass_note_1_class)
         bass_note_2 = get_bass_note_seq(notes_second_half, bass_note_2_class)
         bass_notes = NoteSeq(bass_note_1.notes + bass_note_2.notes)
-        bass_onset_positions = [note.onset // coeff for note in bass_notes.notes]
-        bass_note_onset_pos_1 = [note.onset // coeff for note in bass_note_1.notes]
-        bass_note_onset_pos_2 = [note.onset // coeff for note in bass_note_2.notes]
+        bass_onset_positions = [min(note.onset // coeff, self.time_res - 1) for note in bass_notes.notes]
+        bass_note_onset_pos_1 = [min(note.onset // coeff, self.time_res - 1) for note in bass_note_1.notes]
+        bass_note_onset_pos_2 = [min(note.onset // coeff, self.time_res - 1) for note in bass_note_2.notes]
 
         # 3. Filling note density by position
         fillings = self.get_filling_notes(notes_of_the_bar, melody, bass_notes)
@@ -463,15 +707,17 @@ class Arpeggiator:
         # Get string-fret pair for bass notes (chord root) from the chart
         bass_notes_psf = []
         bass_sf_1 = self.get_bass_sf_from_chart(chart_1)
-        for pos in bass_note_onset_pos_1:
-            string_id, fret = bass_sf_1
-            tab.add_note(pos, string_id, fret)
-            bass_notes_psf.append((pos, string_id, fret))
+        if bass_sf_1 is not None:
+            for pos in bass_note_onset_pos_1:
+                string_id, fret = bass_sf_1
+                tab.add_note(pos, string_id, fret)
+                bass_notes_psf.append((pos, string_id, fret))
         bass_sf_2 = self.get_bass_sf_from_chart(chart_2)
-        for pos in bass_note_onset_pos_2:
-            string_id, fret = bass_sf_2
-            tab.add_note(pos, string_id, fret)
-            bass_notes_psf.append((pos, string_id, fret))
+        if bass_sf_2 is not None:
+            for pos in bass_note_onset_pos_2:
+                string_id, fret = bass_sf_2
+                tab.add_note(pos, string_id, fret)
+                bass_notes_psf.append((pos, string_id, fret))
 
         # Add chord name to the tab
         chord_1 = chart_1.chord_name
@@ -495,7 +741,7 @@ class Arpeggiator:
         filling_positions = all_positions - melody_positions # - set(bass_onset_positions)
         
         # Remove empty positions (no notes at all)
-        note_positions = set([note.onset // coeff for note in notes_of_the_bar.notes])
+        note_positions = set([min(note.onset // coeff, self.time_res - 1) for note in notes_of_the_bar.notes])
         filling_positions = filling_positions & note_positions
         
         filling_positions = list(filling_positions)
@@ -544,6 +790,9 @@ class Arpeggiator:
             if highest_note is not None:
                 sub_mel_pitch[pos] = highest_note.pitch
         all_sub_mel_pitch = [pitch for pitch in sub_mel_pitch if pitch > 0]  # Filter out zero pitches
+        # If no filling pitch data, skip filling and return current tab
+        if len(all_sub_mel_pitch) == 0:
+            return tab
 
         # Do a binary classification of it, to determine assign to high or low string
         voice_assign = [-1] * self.time_res  # -1 means not assigned, 0 means low string, 1 means high string
@@ -630,12 +879,16 @@ class Arpeggiator:
         result = []
 
         for melody_note in melody:
-            pos = melody_note.onset // coeff  # Convert to 8th note position
+            pos = min(melody_note.onset // coeff, self.time_res - 1)  # Clamp position within grid
             note_name = melody_note.get_note_name()
 
             # Find the string-fret pair for this melody note in the chart
             sf = chart.get_sf_from_note_name(note_name)
-            assert sf is not None, f"Melody note {note_name} not found in chart."
+            # assert sf is not None, f"Melody note {note_name} not found in chart."
+            if sf is None:
+                # Fallback: mute this note if it cannot be realized on current chart
+                print(f'Info: Muting melody note {note_name} at position {pos} (not found in chart).')
+                continue
             string_id, fret = sf
             result.append((pos, string_id, fret, note_name))
         return result
@@ -653,6 +906,9 @@ class Arpeggiator:
         """
         # Return the SF with lowest string (largest string ID), and then lowest fret (smallest fret number)
         all_sfs = chart.string_fret_list
+        if not all_sfs:
+            # Nothing to pick as bass (e.g., melody-only or empty chart)
+            return None
         bass_sf = min(all_sfs, key=lambda sf: (-sf[0], sf[1]))
         return bass_sf
 
@@ -694,7 +950,7 @@ class Arpeggiator:
         contour = {}
         onset_dict = {}
         for note in filling_notes.notes:
-            onset = note.onset // coeff  # Convert to 8th note position if needed
+            onset = min(note.onset // coeff, self.time_res - 1)  # Clamp within grid
             onset_dict.setdefault(onset, []).append(note)
         for onset, notes_at_onset in onset_dict.items():
             highest_note = max(notes_at_onset, key=lambda n: n.pitch)
@@ -715,7 +971,7 @@ class Arpeggiator:
 
         density_by_position = {}
         for note in filling_notes.notes:
-            onset = note.onset // coeff  # Convert to 8th note position if needed
+            onset = min(note.onset // coeff, self.time_res - 1)  # Clamp within grid
             density_by_position[onset] = density_by_position.get(onset, 0) + 1
         return density_by_position
     
